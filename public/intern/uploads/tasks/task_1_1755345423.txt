@@ -1,0 +1,206 @@
+@startuml
+title updating scoring flow
+
+' Participant colors
+skinparam participant {
+    BackgroundColor LightBlue
+    BorderColor DarkBlue
+    FontColor Black
+}
+
+skinparam sequence {
+    ArrowColor DarkRed
+    LifeLineBorderColor DarkBlue
+    LifeLineBackgroundColor LightYellow
+}
+
+participant "kycAndScoringService" as kyc #AADFFD
+participant "scoringMtnService" as mtn #FFD9AA
+participant "scoringBIinterface" as BI #D9FFAA
+participant "BI" as bi #FFAAAA
+participant clientRepository #C0D9FF
+participant redis #FFE7BA
+
+kyc -> kyc: set scoring = 0.0
+kyc -> mtn: getScoring(request.getMsisdn())
+mtn -> scoringMtnRepository: findById(msisdn)
+scoringMtnRepository -> mtn: return scoringMtn object
+mtn -> kyc: return scoringMtn object
+
+alt scoringMtn == null
+    activate BI #D9FFAA
+    kyc -> BI: getScoringBI(msisdn)
+    BI --> bi: prepareScoring(msisdn)
+    BI --> bi: getScoring(msisdn)
+    bi --> BI: return client scoring
+    bi --> kyc: return client scoring
+    kyc --> kyc: set scoring == returned scoring
+    deactivate BI
+else scoringMtn != null
+    kyc --> kyc: set scoring1 = scoringMtn.getLoanValue()
+    kyc --> kyc: set scoring2 = scoringInterface.getScoringBI(msisdn)
+    kyc --> kyc: set scoring to max(scoring1, scoring2)
+end
+
+alt scoring >= 0
+    kyc -> clientRepository: findClientById(msisdn)
+    clientRepository --> kyc: return client (object or null)
+
+    alt client != null
+        kyc -> kyc: client.setClientMaxAmount(scoring)
+        kyc -> redis: hashOperations.entries(companyServiceKey)
+        redis --> kyc: companyServiceJson
+        
+        kyc -> kyc: minScoring = parse(companyServiceJson.get("minScoring"))
+        kyc -> kyc: client.setEligible(scoring >= minScoring)
+        kyc -> clientRepository: saveClientToOp(client)
+        kyc -> kyc: form clientFlatKycAndScoring object with new scoring
+        kyc -> clientFlatKycAndScoringRepo: save clientFlatKycAndScoring object
+    else client == null
+        kyc -> kyc: log.info("client msisdn :{} is null", msisdn)
+    end
+else scoring == -1
+    kyc -> kyc: update client scoring and kyc with value 0
+end
+@enduml
+
+
+///
+@startuml
+title Parainage Referral Processing Sequence with Colors
+
+skinparam participant {
+  BackgroundColor #A7C7E7
+  BorderColor #1F497D
+  FontColor #000000
+}
+
+skinparam sequence {
+  ArrowColor #2E74B5
+  LifeLineBorderColor #1F497D
+  LifeLineBackgroundColor #D9E6F2
+}
+
+participant "Subscription" as client
+participant ":ParainageService" as service
+participant ":ParainageInterface" as interface
+participant ":ParainageRepo" as repo
+
+client -> service : findByMsisdn(msisdn, processingNumber)
+activate service
+service -> repo : findByMsisdnAndProcessingNumber(msisdn, processingNumber)
+repo --> service : referral (or null)
+
+alt referral != null
+    service -> service : parainageMapper(referral data, subscriptionConfirmationDto.momoTransactionId)
+    activate service
+    service -> interface : notifyParainage(parainageDto)
+interface -> parainage : notifying parainage(parainageDto)
+ parainage --> interface : responseParainage (non-null if success)
+    interface --> service : returns response
+    deactivate service
+
+    alt responseParainage != null
+        service -> repo : deleteByReferralCodeAndMsisdn(referral.referralCode, referral.msisdn)
+        repo --> service : (deletion confirmation)
+      
+    end
+
+end
+deactivate service
+@enduml
+
+////
+@startuml
+title Subscription Request & Perform Process Flow
+
+skinparam participant {
+  BackgroundColor #A7C7E7
+  BorderColor #1F497D
+  FontColor #000000
+}
+
+skinparam sequence {
+  ArrowColor #2E74B5
+  LifeLineBorderColor #1F497D
+  LifeLineBackgroundColor #D9E6F2
+}
+
+ 
+participant subscription 
+participant SubscriptionServiceImpl as SSI
+participant ClientService as CS
+
+subscription -> SSI: requestSubscription(SubscriptionDto)
+activate SSI
+
+SSI -> SSI: Get recent KYC and Scoring
+
+    SSI -> SSI: Extract validation parameters(minscoring , minAge,checkAge and checkCniNumber) and calculate age
+    SSI -> SSI: Check if client meets eligibility conditions
+SSI -> SSI : build requestPyamentObject and payment Object
+
+    
+    alt Client Eligible
+        alt Payment Option = "ECW"
+            SSI -> CS: RequestingMomoPaymentEcwApi(requestPaymentObject)
+           CS -> ECW : make request to the ECW api link for payment
+            activate CS
+            CS --> SSI: Payment request initiated
+            deactivate CS
+        else Other Payment Option
+            SSI -> CS: RequestingMomoPayementApi(paymentObject)
+            activate CS
+            CS --> SSI: Payment request initiated
+            deactivate CS
+        end
+
+    end
+
+
+deactivate SSI
+@enduml
+////
+@startuml
+title Subscription Request & Perform Process Flow
+
+skinparam participant {
+  BackgroundColor #A7C7E7
+  BorderColor #1F497D
+  FontColor #000000
+}
+
+skinparam sequence {
+  ArrowColor #2E74B5
+  LifeLineBorderColor #1F497D
+  LifeLineBackgroundColor #D9E6F2
+}
+
+ 
+participant ":KycAndScoringService" as kyc
+participant SubscriptionServiceImpl as SSI
+participant ClientService as CS
+
+alt scoringBi != null
+  kyc -> bankRepository: bankConfigurationRepository.findById("Monti")
+bankRepository -> kyc : return bankConfiguration object
+ kyc -> kyc : form a bankCategoryRequest Object with the BI scoring and bankId
+kyc -> bankInterface: getBankCategoryDetail(bankCategoryRequest)
+
+bankInterface -> Bank: requesting Bank Category Detail(bankCategoryRequest)
+Bank  -> bankInterface: return bank Category detail object
+bankInterface -> kyc: return bank category detail
+
+kyc -> scoringMontiInterface : getScoringMonti(msisdn)
+scoringMontiInterface -> BI: get scoring 
+BI -> scoringMontiInterface: return scoring
+scoringMontiInterface -> kyc :return scoring
+alt scoringMonti != null and bankCategoryDetail !=null
+alt bankCategoryDetails.getBalance() + bankConfiguration.getThresholdAmount() > 0 && scoringMonti.getEligibleAmount() > bankConfiguration.getMaxAmount() && scoringMonti.getEligibleAmount() > scoring
+ kyc -> kyc : scoring = scoringMonti.getEligibleAmount()
+end
+end
+end
+kyc-> kyc:return scoring
+
+@enduml

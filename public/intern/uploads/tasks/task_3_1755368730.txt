@@ -1,0 +1,179 @@
+@startuml
+title Client Eligible Amount Process Flow
+
+participant USSD
+participant subscription
+participant KycAndScoringService as KSS
+participant ScoringMtnService as SMS
+participant ScoringBiInterface as SBI
+participant BankConfigurationRepository as BCR
+participant BankInterface as BI
+participant ScoringMontiInterface as SMI
+participant ClientService as CS
+
+
+USSD -> subscription : get client eligibility amount
+subscription -> KSS: getClientEligibleAmount(FindKYCRequestDto)
+activate KSS
+
+KSS -> SMS: getScoring(msisdn)
+activate SMS
+SMS --> KSS: ScoringMtn or null
+deactivate SMS
+
+KSS -> SBI: getScoringBi(msisdn)
+activate SBI
+SBI --> KSS: ResponseGetScoringBi or null
+deactivate SBI
+
+KSS -> KSS: evaluateScoringMomokash(scoringMtn, scoringBi)
+note over KSS: Calculate scoring = Math.max(scoringMtn.loanValue, scoringBi.score)\nor use single available value
+
+KSS -> BCR: findById("Monti")
+activate BCR
+BCR --> KSS: BankConfiguration or null
+deactivate BCR
+
+alt BankConfiguration exists and scoringBi not null
+    KSS -> BI: getBankCategoryDetail(bankCategoryRequest)
+    activate BI
+    BI --> KSS: BankCategoryDetails or null
+    deactivate BI
+    
+    KSS -> SMI: getScoringMonti(msisdn)
+    activate SMI
+    SMI --> KSS: ScoringMonti or null
+    deactivate SMI
+    
+    KSS -> KSS: evaluateScoringMonti(scoring, msisdn, scoringBi)
+    note over KSS: Check if scoringMonti.eligibleAmount > scoring\nand meets balance + threshold conditions
+end
+
+KSS -> KSS: updateScoringClientMaxAmountAndEligibility(msisdn, scoring)
+
+KSS -> CS: updateClientMaxAmountAndEligibility(msisdn, scoring)
+activate CS
+
+CS -> CS: findClientById(msisdn)
+note over CS: Get existing client
+
+alt Client exists
+    CS -> CS: client.setClientMaxAmount(amount)
+    CS -> CS: client.setEligible(amount >= minScoring)
+    CS -> CS: saveClientToOp(client)
+end
+
+CS --> KSS: Updated
+deactivate CS
+
+KSS -> KSS: saveClientKycAndScoring(msisdn, scoring)
+
+KSS --> subscription: scoring value
+subscription --> USSD
+
+deactivate KSS
+@enduml
+@startuml
+title Multiple Isolated State Transitions
+
+skinparam state {
+  BackgroundColor #F0F8FF
+  BorderColor black
+}
+
+state "Scoring.value state" as scoring {
+  [*] --> negative_one : scoring = -1 (initial value)
+  negative_one --> scoringMtn_value : scoringMtn != null && scoringBi == null
+  negative_one --> scoringBi_value : scoringMtn == null && scoringBi != null
+  negative_one --> max_value : Both scoringMtn and scoringBi available
+  negative_one --> unchanged : Both scoringMtn and scoringBi are null
+  max_value --> scoringMonti_value : evaluateScoringMonti() conditions met
+  scoringMtn_value --> scoringMonti_value : evaluateScoringMonti() conditions met
+  scoringBi_value --> scoringMonti_value : evaluateScoringMonti() conditions met
+  max_value --> [*] : No Monti upgrade
+  scoringMtn_value --> [*] : No Monti upgrade
+  scoringBi_value --> [*] : No Monti upgrade
+  scoringMonti_value --> [*]
+  unchanged --> [*]
+
+  note right of negative_one
+    Initial scoring value 
+    before evaluation
+  end note
+
+  note right of scoringMtn_value
+    Using scoringMtn.loanValue 
+    when only MTN scoring available
+  end note
+
+  note right of scoringBi_value
+    Using scoringBi.score when 
+    only BI scoring available
+  end note
+
+  note right of max_value
+    Math.max(scoringMtn.loanValue, 
+    scoringBi.score)
+  end note
+
+  note right of scoringMonti_value
+    Updated to scoringMonti.eligibleAmount
+    when conditions are met
+  end note
+}
+
+
+state "Client.clientMaxAmount state" as clientMaxAmount {
+  [*] --> current_amount : Existing client amount
+  current_amount --> new_amount : setClientMaxAmount(amount)
+  new_amount --> zero : amount <= 0 (set to 0)
+  new_amount --> positive_amount : amount > 0
+  zero --> [*]
+  positive_amount --> [*]
+
+  note right of current_amount
+    Client's existing 
+    maximum amount
+  end note
+
+  note right of new_amount
+    New amount from 
+    scoring calculation
+  end note
+
+  note right of zero
+    Amount set to 0 if 
+    scoring <= 0
+  end note
+
+  note right of positive_amount
+    Valid positive amount 
+    from scoring
+  end note
+}
+
+
+
+state "Client.eligible state" as clientEligible {
+  [*] --> current_eligible : Current eligibility status
+  current_eligible --> true : amount >= minScoring
+  current_eligible --> false : amount < minScoring
+  true --> [*]
+  false --> [*]
+
+  note right of current_eligible
+    Client's current 
+    eligibility status
+  end note
+
+  note right of true
+    Client is eligible 
+    (amount >= minScoring)
+  end note
+
+  note right of false
+    Client is not eligible 
+    (amount < minScoring)
+  end note
+}
+@enduml
